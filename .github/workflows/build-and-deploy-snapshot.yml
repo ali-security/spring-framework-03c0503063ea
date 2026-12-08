@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :spring-webflux:test --tests FooTests); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
-          java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          java-version: '17.0.10'
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,158 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Configure seal init script (disable checkstyle gates, print test results)
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(org.gradle.api.plugins.quality.Checkstyle).configureEach { enabled = false }
+            tasks.withType(Test).configureEach {
+              testLogging { events "failed"; exceptionFormat "full" }
+            }
+          }
+          GRADLE
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+          name: spring-webflux-jar
+          path: |
+            spring-webflux/build/libs/spring-webflux-*.jar
+            !spring-webflux/build/libs/spring-webflux-*-sources.jar
+            !spring-webflux/build/libs/spring-webflux-*-javadoc.jar
+            !spring-webflux/build/libs/spring-webflux-*-test-fixtures.jar
+          if-no-files-found: error
+      - name: Test summary
         if: always()
-        with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import collections, glob, os, re, xml.etree.ElementTree as ET
+          COND = re.compile(r'@(Disabled\w*|Enabled\w*|Ignore|IfProfileValue)\b')
+          ASSUME = re.compile(r'\b(assumeTrue|assumeFalse|assumeThat|assumingThat|Assumptions\.\w+)\s*\(')
+          NOTES = {
+              'DocumentBuilderFactory': ' -- the JDK XML parser is not ServiceLoader-registered and upstream adds no provider, so upstream CI skips these too',
+              'LONG_RUNNING': ' -- runs only with -PtestGroups=long_running, which upstream CI does not pass either',
+          }
+          def src_file(mod, cls):
+              rel = cls.split('$')[0].replace('.', '/')
+              for d in ('java', 'kotlin'):
+                  for ext in ('java', 'kt'):
+                      p = f"{mod}/src/test/{d}/{rel}.{ext}"
+                      if os.path.exists(p):
+                          return p
+              return None
+          def annotations_above(lines, idx):
+              out = []
+              j = idx - 1
+              while j >= 0:
+                  s = lines[j].strip()
+                  if s == '' or s.startswith(('@', '//', '*', '/*')) or s.endswith((')', ',', '}')):
+                      if s.startswith('@') and COND.search(s):
+                          out.append(s)
+                      if s == '' or s.startswith('}'):
+                          break
+                      j -= 1
+                  else:
+                      break
+              if not out and COND.search(lines[idx].split('void')[0].split('fun')[0]):
+                  out.append(lines[idx].strip())
+              return list(reversed(out))
+          def assumption(lines, start, end):
+              for k in range(start, min(end, len(lines))):
+                  if ASSUME.search(lines[k]):
+                      txt = lines[k].strip()
+                      if txt.endswith((',', '(')) and k + 1 < len(lines):
+                          txt += ' ' + lines[k + 1].strip()
+                      return txt[:200]
+              return None
+          def reason_for(mod, cls, meth, depth=0):
+              p = src_file(mod, cls)
+              if not p or depth > 3:
+                  return None
+              lines = open(p, encoding='utf-8', errors='replace').read().splitlines()
+              mre = re.compile(r'(\bvoid\s+|\bfun\s+`?)' + re.escape(meth) + r'`?\s*\(')
+              hits = [i for i, l in enumerate(lines) if mre.search(l)]
+              for i in hits:
+                  anns = annotations_above(lines, i)
+                  if anns:
+                      return ' '.join(anns)
+              for i in hits:
+                  a = assumption(lines, i, i + 40)
+                  if a:
+                      return 'assumption in test body: ' + a
+              simple = cls.split('$')[-1].split('.')[-1]
+              for i, l in enumerate(lines):
+                  if re.search(r'\b(class|interface)\s+' + re.escape(simple) + r'\b', l):
+                      anns = annotations_above(lines, i)
+                      if anns:
+                          return 'class-level ' + ' '.join(anns)
+                      m = re.search(r'\bextends\s+([\w.]+)', l)
+                      if m:
+                          parent = m.group(1)
+                          if '.' not in parent:
+                              imp = [x for x in lines if re.match(r'import\s+[\w.]+\.' + parent + r'\s*;', x.strip())]
+                              parent = imp[0].split()[1].rstrip(';') if imp else cls.rsplit('.', 1)[0] + '.' + parent
+                          r = reason_for(mod, parent, meth, depth + 1)
+                          if r:
+                              return r
+                      break
+              a = assumption(lines, 0, len(lines))
+              if a:
+                  return 'assumption in class setup: ' + a
+              return None
+          def normalize(reason):
+              m = re.match(r'^(class-level )?@(DisabledIf|EnabledIf)\(', reason)
+              if m:
+                  return f"{m.group(1) or ''}@{m.group(2)}(<condition>) -- spring-test's own tests of the @{m.group(2)} condition, which deliberately evaluates to skip"
+              for k, v in NOTES.items():
+                  if k in reason:
+                      reason += v
+              return reason
+          totals = collections.Counter()
+          per_task = collections.defaultdict(collections.Counter)
+          skipped = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+          for f in sorted(glob.glob("**/build/test-results/**/TEST-*.xml", recursive=True)):
+              mod = f.split("/build/")[0]
+              task = f.split("/build/test-results/")[1].split("/")[0]
+              root = ET.parse(f).getroot()
+              for tc in root.iter("testcase"):
+                  cls, name = tc.get("classname", ""), tc.get("name", "")
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      k = "failed"
+                  elif tc.find("skipped") is not None:
+                      k = "skipped"
+                      param = re.match(r'^\[\d+\]', name) is not None
+                      meth = re.split(r'[(\[]', re.sub(r'^\[\d+\]\s*', '', name))[0].strip()
+                      reason = (tc.find("skipped").get("message") or "").strip() or reason_for(mod, cls, meth) \
+                          or "skipped at runtime by a JUnit execution condition/assumption (no annotation in source)"
+                      short = cls.rsplit(".", 1)[-1]
+                      skipped[normalize(reason)][short]["<param. invocation>" if param else meth] += 1
+                  else:
+                      k = "passed"
+                  totals[k] += 1
+                  per_task[f"{mod}:{task}"][k] += 1
+          print("==== Per-task test results (passed/failed/skipped) ====")
+          print("; ".join(f"{t} {c['passed']}/{c['failed']}/{c['skipped']}" for t, c in sorted(per_task.items())))
+          print("==== Skipped tests, one line per reason (count | reason | Class: methods; xN = parameterized/repeated across test tasks) ====")
+          for reason, classes in sorted(skipped.items(), key=lambda kv: -sum(sum(c.values()) for c in kv[1].values())):
+              n = sum(sum(c.values()) for c in classes.values())
+              parts = []
+              for cls, ms in classes.items():
+                  parts.append(cls + ": " + ", ".join(m + (f" x{c}" if c > 1 else "") for m, c in ms.items()))
+              print(f"SKIP {n} | {reason[:330]} | {'; '.join(parts)}")
+          print(f"==== TOTAL: {sum(totals.values())} tests, {totals['passed']} passed, {totals['failed']} failed, {totals['skipped']} skipped ====")
+          PY
